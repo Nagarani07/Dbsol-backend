@@ -7,24 +7,26 @@ import { createClient } from "@supabase/supabase-js";
 dotenv.config();
 
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-if (!supabaseUrl || !supabaseKey) {
-  throw new Error(
-    "Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY in Backend/.env",
-  );
-}
+const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+const supabaseKey =
+  process.env.SUPABASE_PUBLISHABLE_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+const supabaseServiceRoleKey =
+  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY;
+console.log("Supabase configuration status:");
+console.log("URL:", Boolean(supabaseUrl));
+console.log("Publishable key:", Boolean(supabaseKey));
+console.log("Service role key:", Boolean(supabaseServiceRoleKey));
+const supabaseConfigured = Boolean(supabaseUrl && supabaseKey);
 
 const app = express();
-const authClient = createClient(supabaseUrl, supabaseKey, {
+const authClient = supabaseConfigured ? createClient(supabaseUrl, supabaseKey, {
   auth: {
     autoRefreshToken: false,
     persistSession: false,
   },
-});
-const accountLookupClient = supabaseServiceRoleKey
+}) : null;
+const accountLookupClient = supabaseConfigured && supabaseServiceRoleKey
   ? createClient(supabaseUrl, supabaseServiceRoleKey, {
     auth: {
       autoRefreshToken: false,
@@ -38,6 +40,13 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 const authenticate = async (req, res, next) => {
+  if (!supabaseConfigured) {
+    return res.status(503).json({
+      success: false,
+      message: "Supabase authentication is not configured.",
+    });
+  }
+
   const authorization = req.get("authorization") || "";
   const token = authorization.startsWith("Bearer ")
     ? authorization.slice("Bearer ".length)
@@ -47,44 +56,52 @@ const authenticate = async (req, res, next) => {
     return res.status(401).json({ success: false, message: "Sign-in required." });
   }
 
-const supabase = createClient(supabaseUrl, supabaseKey, {
-  global: {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  },
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false,
-  },
-});
-
-  const { data, error } = await supabase.auth.getUser(token);
+const { data, error } = await authClient.auth.getUser(token);
   if (error || !data.user) {
     return res.status(401).json({ success: false, message: "Session expired. Sign in again." });
   }
 
-  req.supabase = supabase;
+  // Data access uses the service-role client so the API works even when the
+  // database has RLS enabled without matching policies. User authorization is
+  // enforced per endpoint (requireAdmin / user_id filters) below.
+  req.supabase = accountLookupClient || createClient(supabaseUrl, supabaseKey, {
+    global: {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    },
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
   req.user = data.user;
   next();
 };
-
 const requireAdmin = async (req, res, next) => {
   const { data, error } = await req.supabase
     .from("admin")
     .select("email")
-    .limit(1)
+    .eq("email", req.user.email)
     .maybeSingle();
 
   if (error) {
-    return res.status(403).json({ success: false, message: "Unable to verify admin access." });
+    return res.status(403).json({
+      success: false,
+      message: "Unable to verify admin access."
+    });
   }
+
   if (!data) {
-    return res.status(403).json({ success: false, message: "Admin access required." });
+    return res.status(403).json({
+      success: false,
+      message: "Admin access required."
+    });
   }
 
   next();
 };
+ 
 
 const getProfile = async (supabase, email) => {
   const [adminResult, employeeResult] = await Promise.all([
@@ -119,6 +136,17 @@ const getProfile = async (supabase, email) => {
     admin: adminResult.data,
     employee: employeeResult.data,
   };
+};
+
+const isAdminEmail = async (supabase, email) => {
+  const { data, error } = await supabase
+    .from("admin")
+    .select("email")
+    .eq("email", email)
+    .maybeSingle();
+
+  if (error) throw error;
+  return Boolean(data);
 };
 
 app.post("/api/login", async (req, res) => {
@@ -193,20 +221,8 @@ app.post("/api/login", async (req, res) => {
     });
   }
 
-const userClient = createClient(supabaseUrl, supabaseKey, {
-  global: {
-    headers: {
-      Authorization: `Bearer ${data.session.access_token}`,
-    },
-  },
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false,
-  },
-});
-
   try {
-    const profile = await getProfile(userClient, data.user.email);
+    const profile = await getProfile(accountLookupClient, data.user.email);
     if (!profile) {
       return res.status(403).json({
         success: false,
@@ -249,12 +265,25 @@ app.get("/api/profile", authenticate, async (req, res) => {
 });
 
 app.get("/api/employees", authenticate, async (req, res) => {
-  const { data, error } = await req.supabase
+  let isAdmin;
+  try {
+    isAdmin = await isAdminEmail(req.supabase, req.user.email);
+  } catch (error) {
+    console.error("Employee admin check error:", error.message);
+    return res.status(500).json({ success: false, message: "Unable to load employees." });
+  }
+
+  let query = req.supabase
     .from("employee")
     .select(
       "emp_id,user_id,first_name,last_name,email,mobile,alternate_mobile,gender,dob,department,designation,joining_date,salary,employee_type,leave_balance,permanent_address,temporary_address,marital_status,status,is_admin",
-    )
-    .order("emp_id");
+    );
+
+  if (!isAdmin) {
+    query = query.eq("email", req.user.email);
+  }
+
+  const { data, error } = await query.order("emp_id");
 
   if (error) {
     console.error("Employees API error:", error.message);
@@ -326,12 +355,27 @@ app.delete("/api/employees/:empId", authenticate, requireAdmin, async (req, res)
 });
 
 app.get("/api/leave-requests", authenticate, async (req, res) => {
-  const { data: requests, error } = await req.supabase
-    .from("apply_leave")
+  let isAdmin;
+  try {
+    isAdmin = await isAdminEmail(req.supabase, req.user.email);
+  } catch (error) {
+    console.error("Leave admin check error:", error.message);
+    return res.status(500).json({ success: false, message: "Unable to load leave requests." });
+  }
+
+  let query = req.supabase
+    .from("leave_requests")
     .select(
       "leave_request_id,user_id,emp_id,request_type,leave_type,from_date,to_date,days,reason,status,applied_at",
-    )
-    .order("leave_request_id", { ascending: false });
+    );
+
+  if (!isAdmin) {
+    query = query.eq("user_id", req.user.id);
+  }
+
+  const { data: requests, error } = await query.order("leave_request_id", {
+    ascending: false,
+  });
 
   if (error) {
     console.error("Leave requests API error:", error.message);
@@ -406,7 +450,7 @@ app.post("/api/apply-leave", authenticate, async (req, res) => {
   }
 
   const { data, error } = await req.supabase
-    .from("apply_leave")
+    .from("leave_requests")
     .insert({
       user_id: req.user.id,
       emp_id: employee.emp_id,
@@ -442,7 +486,7 @@ app.patch(
     }
 
     const { data, error } = await req.supabase
-      .from("apply_leave")
+      .from("leave_requests")
       .update({ status })
       .eq("leave_request_id", leaveId)
       .select("leave_request_id,status")
@@ -615,6 +659,10 @@ app.get("/", (req, res) => {
 
 // Start Server
 const PORT = process.env.SERVER_PORT || 5000;
+
+if (!supabaseConfigured) {
+  console.warn("Supabase is not configured; Supabase-backed endpoints are unavailable.");
+}
 
 app.listen(PORT, () => {
   console.log(`✅ Server running on port ${PORT}`);
