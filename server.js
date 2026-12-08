@@ -797,14 +797,18 @@ app.get("/", (req, res) => {
   });
 });
 
-// Start Server
-const PORT = process.env.SERVER_PORT || 5000;
+// Start Server (skipped on Vercel, where the app is exported as a function)
+const PORT = process.env.PORT || process.env.SERVER_PORT || 5000;
 
 if (!supabaseConfigured) {
   console.warn("Supabase is not configured; Supabase-backed endpoints are unavailable.");
 }
 
-app.listen(PORT, () => {
-  console.log(`✅ Server running on port ${PORT}`);
-  console.log(`✅ Contact API: http://localhost:${PORT}/api/contact`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`✅ Server running on port ${PORT}`);
+    console.log(`✅ Contact API: http://localhost:${PORT}/api/contact`);
+  });
+}
+
+export default app;
