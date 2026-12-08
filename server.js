@@ -149,6 +149,37 @@ const isAdminEmail = async (supabase, email) => {
   return Boolean(data);
 };
 
+// Find a Supabase Auth user by id or email. Returns null when none exists.
+const findAuthUser = async ({ id, email } = {}) => {
+  if (!accountLookupClient) return null;
+
+  if (id) {
+    const { data, error } = await accountLookupClient.auth.admin.getUserById(id);
+    if (!error && data?.user) return data.user;
+  }
+
+  if (!email) return null;
+
+  let page = 1;
+  const perPage = 1000;
+  for (;;) {
+    const { data, error } = await accountLookupClient.auth.admin.listUsers({
+      page,
+      perPage,
+    });
+    if (error) throw error;
+    const match = data.users.find(
+      (user) => user.email?.toLowerCase() === email.toLowerCase(),
+    );
+    if (match) return match;
+    if (data.users.length < perPage) return null;
+    page += 1;
+  }
+};
+
+const EMPLOYEE_SELECT =
+  "emp_id,user_id,first_name,last_name,email,mobile,alternate_mobile,gender,dob,department,designation,joining_date,salary,employee_type,leave_balance,permanent_address,temporary_address,marital_status,status,is_admin";
+
 app.post("/api/login", async (req, res) => {
   const requestBody = req.body && typeof req.body === "object" ? req.body : {};
   const loginId = String(requestBody.loginId || "").trim();
@@ -293,7 +324,9 @@ app.get("/api/employees", authenticate, async (req, res) => {
 });
 
 app.post("/api/employees", authenticate, requireAdmin, async (req, res) => {
-  const employee = req.body;
+  const { password, ...employee } =
+    req.body && typeof req.body === "object" ? req.body : {};
+
   if (!employee.emp_id || !employee.first_name || !employee.last_name || !employee.email) {
     return res.status(400).json({
       success: false,
@@ -301,37 +334,144 @@ app.post("/api/employees", authenticate, requireAdmin, async (req, res) => {
     });
   }
 
+  if (!accountLookupClient) {
+    return res.status(503).json({
+      success: false,
+      message: "Login account creation is not configured on the server.",
+    });
+  }
+
+  const email = String(employee.email).trim().toLowerCase();
+  employee.email = email;
+
+  if (typeof password !== "string" || password.length < 8) {
+    return res.status(400).json({
+      success: false,
+      message: "A login password of at least 8 characters is required to create an employee login.",
+    });
+  }
+
+  let authUser;
+  try {
+    const existingUser = await findAuthUser({ email });
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        message: "A login already exists for this email. Use a different email.",
+      });
+    }
+
+    const { data, error } = await accountLookupClient.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+    });
+    if (error) throw error;
+    authUser = data.user;
+  } catch (error) {
+    console.error("Create employee login error:", error.message);
+    return res.status(400).json({
+      success: false,
+      message: `Unable to create employee login: ${error.message}`,
+    });
+  }
+
   const { data, error } = await req.supabase
     .from("employee")
-    .insert(employee)
-    .select(
-      "emp_id,user_id,first_name,last_name,email,mobile,alternate_mobile,gender,dob,department,designation,joining_date,salary,employee_type,leave_balance,permanent_address,temporary_address,marital_status,status,is_admin",
-    )
+    .insert({ ...employee, email, user_id: authUser.id })
+    .select(EMPLOYEE_SELECT)
     .maybeSingle();
 
   if (error) {
     console.error("Create employee API error:", error.message);
+    try {
+      await accountLookupClient.auth.admin.deleteUser(authUser.id);
+    } catch (cleanupError) {
+      console.error("Create employee rollback error:", cleanupError.message);
+    }
     return res.status(400).json({ success: false, message: error.message });
   }
   res.status(201).json(data);
 });
 
 app.patch("/api/employees/:empId", authenticate, requireAdmin, async (req, res) => {
+  const { password, ...updates } =
+    req.body && typeof req.body === "object" ? req.body : {};
+
+  if (updates.email) {
+    updates.email = String(updates.email).trim().toLowerCase();
+  }
+
+  const { data: current, error: currentError } = await req.supabase
+    .from("employee")
+    .select("emp_id,email,user_id")
+    .eq("emp_id", req.params.empId)
+    .maybeSingle();
+
+  if (currentError) {
+    console.error("Update employee lookup error:", currentError.message);
+    return res.status(400).json({ success: false, message: currentError.message });
+  }
+  if (!current) {
+    return res.status(404).json({ success: false, message: "Employee not found." });
+  }
+
+  if (typeof password === "string" && password.length > 0) {
+    if (password.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: "The new login password must be at least 8 characters.",
+      });
+    }
+    if (!accountLookupClient) {
+      return res.status(503).json({
+        success: false,
+        message: "Login account updates are not configured on the server.",
+      });
+    }
+
+    try {
+      const authUser = await findAuthUser({
+        id: current.user_id,
+        email: updates.email || current.email,
+      });
+
+      if (authUser) {
+        const { error } = await accountLookupClient.auth.admin.updateUserById(
+          authUser.id,
+          { password, email_confirm: true },
+        );
+        if (error) throw error;
+        updates.user_id = authUser.id;
+      } else {
+        const { data: created, error } =
+          await accountLookupClient.auth.admin.createUser({
+            email: updates.email || current.email,
+            password,
+            email_confirm: true,
+          });
+        if (error) throw error;
+        updates.user_id = created.user.id;
+      }
+    } catch (error) {
+      console.error("Update employee login error:", error.message);
+      return res.status(400).json({
+        success: false,
+        message: `Unable to update employee login: ${error.message}`,
+      });
+    }
+  }
+
   const { data, error } = await req.supabase
     .from("employee")
-    .update(req.body)
+    .update(updates)
     .eq("emp_id", req.params.empId)
-    .select(
-      "emp_id,user_id,first_name,last_name,email,mobile,alternate_mobile,gender,dob,department,designation,joining_date,salary,employee_type,leave_balance,permanent_address,temporary_address,marital_status,status,is_admin",
-    )
+    .select(EMPLOYEE_SELECT)
     .maybeSingle();
 
   if (error) {
     console.error("Update employee API error:", error.message);
     return res.status(400).json({ success: false, message: error.message });
-  }
-  if (!data) {
-    return res.status(404).json({ success: false, message: "Employee not found." });
   }
   res.json(data);
 });
