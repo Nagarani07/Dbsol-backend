@@ -7,17 +7,44 @@ import { createClient } from "@supabase/supabase-js";
 dotenv.config();
 
 
-const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseKey =
-  process.env.SUPABASE_PUBLISHABLE_KEY ||
-  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-const supabaseServiceRoleKey =
-  process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY;
+// Read an env value, trimming spaces and stripping accidental surrounding
+// quotes (Render does not strip quotes the way dotenv does).
+const readEnv = (...names) => {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (typeof raw !== "string") continue;
+    const cleaned = raw.trim().replace(/^["']|["']$/g, "").trim();
+    if (cleaned) return cleaned;
+  }
+  return "";
+};
+
+const supabaseUrl = readEnv(
+  "SUPABASE_URL",
+  "NEXT_PUBLIC_SUPABASE_URL",
+).replace(/\/+$/, "");
+const supabaseKey = readEnv(
+  "SUPABASE_PUBLISHABLE_KEY",
+  "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+);
+const supabaseServiceRoleKey = readEnv(
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "SUPABASE_SECRET_KEY",
+);
+const hasValidSupabaseUrl = /^https?:\/\/[^\s]+$/i.test(supabaseUrl);
 console.log("Supabase configuration status:");
-console.log("URL:", Boolean(supabaseUrl));
+console.log("URL valid:", hasValidSupabaseUrl);
+console.log("URL:", supabaseUrl || "(not set)");
 console.log("Publishable key:", Boolean(supabaseKey));
 console.log("Service role key:", Boolean(supabaseServiceRoleKey));
-const supabaseConfigured = Boolean(supabaseUrl && supabaseKey);
+
+const supabaseConfigured = Boolean(hasValidSupabaseUrl && supabaseKey);
+
+if (supabaseUrl && !hasValidSupabaseUrl) {
+  console.warn(
+    "SUPABASE_URL is set but is not a valid http(s) URL. Check for quotes or spaces in the hosting environment.",
+  );
+}
 
 const app = express();
 const authClient = supabaseConfigured ? createClient(supabaseUrl, supabaseKey, {
