@@ -19,10 +19,19 @@ const readEnv = (...names) => {
   return "";
 };
 
-const supabaseUrl = readEnv(
+let supabaseUrl = readEnv(
   "SUPABASE_URL",
   "NEXT_PUBLIC_SUPABASE_URL",
 ).replace(/\/+$/, "");
+
+// Accept a bare domain (e.g. "xxxx.supabase.co") by adding https://.
+if (
+  supabaseUrl &&
+  !/^https?:\/\//i.test(supabaseUrl) &&
+  /^[\w.-]+\.[a-z]{2,}(\/.*)?$/i.test(supabaseUrl)
+) {
+  supabaseUrl = `https://${supabaseUrl}`;
+}
 const supabaseKey = readEnv(
   "SUPABASE_PUBLISHABLE_KEY",
   "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
